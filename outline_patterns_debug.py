@@ -35,12 +35,13 @@ from place_patterns import place_from_json
 
 class AssembledPage:
     """Minimal page-like object so the existing detect_* functions keep working."""
-    def __init__(self, paths, rect):
+    def __init__(self, paths, rect, text_spans=None):
         self._paths = paths
         self.rect = rect
         self.mediabox = rect
         self.cropbox = rect
         self.rotation = 0
+        self.text_spans = text_spans or []
 
     def get_drawings(self):
         return self._paths
@@ -4661,6 +4662,109 @@ def expand_folds_in_selection(selected, parallel_dot_min=0.92):
 
     return selected
 
+def detect_piece_text_orientation(piece, text_spans):
+    """
+    Consensus text-up inside a piece polygon.
+    Returns (angle_deg, confidence, matching_texts) or (None, 0.0, []).
+    angle_deg = atan2(uy, ux) in PDF coords (y down); horizontal LTR ≈ -90°.
+    """
+    from shapely.geometry import Polygon, Point
+
+    pts = piece.get("points") or []
+    if len(pts) < 3:
+        return None, 0.0, []
+    try:
+        poly = Polygon([(float(x), float(y)) for x, y in pts])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+    except Exception:
+        return None, 0.0, []
+    if poly is None or poly.is_empty:
+        return None, 0.0, []
+
+    vx = vy = wsum = 0.0
+    matching = []
+    for sp in text_spans or []:
+        origin = sp.get("origin")
+        if not origin or len(origin) < 2:
+            continue
+        try:
+            pt = Point(float(origin[0]), float(origin[1]))
+            if not (poly.contains(pt) or poly.buffer(3.0).contains(pt)):
+                continue
+        except Exception:
+            continue
+        up = sp.get("up") or [0.0, -1.0]
+        ux, uy = float(up[0]), float(up[1])
+        w = max(float(sp.get("size") or 1.0), 0.5) * max(len(sp.get("text") or ""), 1)
+        vx += ux * w
+        vy += uy * w
+        wsum += w
+        matching.append(sp.get("text") or "")
+
+    if wsum <= 0:
+        return None, 0.0, []
+    L = math.hypot(vx, vy)
+    if L < 1e-9:
+        return None, 0.0, []
+    ux, uy = vx / L, vy / L
+    angle = math.degrees(math.atan2(uy, ux))
+    conf = min(1.0, wsum / 50.0)
+    return float(angle), float(conf), matching[:12]
+
+
+def attach_text_orientation(selected, text_spans):
+    """
+    Set up_angle_deg / up_source / up_confidence / up_flipped on pieces
+    of directional fabrics. Grain is a provisional fallback (180° ambiguous).
+    """
+    for fab in selected.get("fabrics") or []:
+        if not fab.get("directional"):
+            continue
+        for piece in fab.get("pieces") or []:
+            angle, conf, texts = detect_piece_text_orientation(piece, text_spans)
+            source = "text"
+            if angle is None or conf < 0.15:
+                angle = None
+                source = None
+                texts = []
+
+            if angle is None:
+                for line in piece.get("lines") or []:
+                    if line.get("type") != "grain":
+                        continue
+                    d = line.get("direction")
+                    if d and len(d) >= 2:
+                        dx, dy = float(d[0]), float(d[1])
+                    else:
+                        eps = line.get("endpoints") or []
+                        if len(eps) < 2:
+                            continue
+                        dx = float(eps[1][0]) - float(eps[0][0])
+                        dy = float(eps[1][1]) - float(eps[0][1])
+                    if math.hypot(dx, dy) < 1e-9:
+                        continue
+                    angle = math.degrees(math.atan2(dy, dx))
+                    source = "grain"
+                    conf = 0.25
+                    break
+
+            if angle is None:
+                angle = -90.0  # page up in PDF coords
+                source = "default"
+                conf = 0.0
+
+            piece["up_angle_deg"] = float(angle)
+            piece["up_source"] = source
+            piece["up_confidence"] = float(conf)
+            piece["up_flipped"] = False
+            piece["detected_text"] = list(texts)
+            print(
+                f"  orient piece src={piece.get('source_piece')} "
+                f"up={angle:.1f}° source={source} conf={conf:.2f} "
+                f"texts={texts[:3]!r}",
+                flush=True,
+            )
 
 def preview_final_pieces(selected):
     """
@@ -5112,13 +5216,21 @@ def main():
 
     print("\n=== Assembling pattern pages ===")
     assembled_pat = assemble_pages_with_layout(pattern_doc, pat_pages, layout)
-    page = AssembledPage(assembled_pat["paths"], assembled_pat["global_rect"])
+    page = AssembledPage(
+        assembled_pat["paths"],
+        assembled_pat["global_rect"],
+        text_spans=assembled_pat.get("text_spans") or [],
+    )
+    print(f"  pattern text spans: {len(page.text_spans)}", flush=True)
 
     print("\n=== Assembling lines / instructions pages ===")
     assembled_lines = assemble_pages_with_layout(instr_doc, line_pages, layout)
     page_lines = AssembledPage(
-        assembled_lines["paths"], assembled_lines["global_rect"]
+        assembled_lines["paths"],
+        assembled_lines["global_rect"],
+        text_spans=assembled_lines.get("text_spans") or [],
     )
+    print(f"  lines text spans: {len(page_lines.text_spans)}", flush=True)
 
     print("\n=== LINES – grain / fold ===")
     lines = step_lines_detect(
@@ -5250,6 +5362,12 @@ def main():
             return
 
         expand_folds_in_selection(selected)
+
+        print("\n=== Text orientation (auto) ===", flush=True)
+        orient_spans = list(getattr(page, "text_spans", None) or [])
+        orient_spans += list(getattr(page_lines, "text_spans", None) or [])
+        print(f"  orient using {len(orient_spans)} text spans", flush=True)
+        attach_text_orientation(selected, orient_spans)
 
         print("\n=== Final cut outlines (after folds) ===")
         preview_result = preview_final_pieces(selected)
