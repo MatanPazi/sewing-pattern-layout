@@ -221,6 +221,7 @@ def assemble_pages_with_layout(doc, pages, layout):
     overlap = layout["overlap"]
 
     global_paths = []
+    global_text_spans = []
     all_x = []
     all_y = []
     used_transforms = []
@@ -291,6 +292,60 @@ def assemble_pages_with_layout(doc, pages, layout):
             all_x.extend(xs)
             all_y.extend(ys)
 
+        # Text spans (assembled coords). Same indent as "for path in page.get_drawings()"
+        try:
+            td = page.get_text("dict")
+            n_before = len(global_text_spans)
+            for block in (td or {}).get("blocks") or []:
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines") or []:
+                    d = line.get("dir") or (1.0, 0.0)
+                    try:
+                        dx, dy = float(d[0]), float(d[1])
+                    except Exception:
+                        dx, dy = 1.0, 0.0
+                    L = math.hypot(dx, dy) or 1.0
+                    dx, dy = dx / L, dy / L
+                    ux, uy = dy, -dx
+                    for span in line.get("spans") or []:
+                        try:
+                            text = (span.get("text") or "").strip()
+                            if not text:
+                                continue
+                            bb = span.get("bbox")
+                            if not bb or len(bb) < 4:
+                                continue
+                            r = fitz.Rect(
+                                float(bb[0]), float(bb[1]),
+                                float(bb[2]), float(bb[3]),
+                            ) * mat
+                            cx = 0.5 * (r.x0 + r.x1)
+                            cy = 0.5 * (r.y0 + r.y1)
+                            try:
+                                size = float(span.get("size") or 0.0)
+                            except Exception:
+                                size = 0.0
+                            global_text_spans.append({
+                                "text": text,
+                                "bbox": [float(r.x0), float(r.y0),
+                                         float(r.x1), float(r.y1)],
+                                "origin": (float(cx), float(cy)),
+                                "dir": [float(dx), float(dy)],
+                                "up": [float(ux), float(uy)],
+                                "size": size,
+                                "page": int(pno),
+                            })
+                        except Exception:
+                            continue
+            print(
+                f"  assemble page {pno}: +{len(global_text_spans) - n_before} spans "
+                f"(total {len(global_text_spans)})",
+                flush=True,
+            )
+        except Exception as e:
+            print(f"  assemble page {pno}: text FAILED: {e}", flush=True)
+
     if not all_x:
         global_rect = fitz.Rect(0, 0, tile_w, tile_h)
     else:
@@ -312,6 +367,7 @@ def assemble_pages_with_layout(doc, pages, layout):
         "grid": (cols, rows),
         "page_transforms": used_transforms,
         "layout": layout,
+        "text_spans": global_text_spans,
     }
 
 
@@ -3189,6 +3245,7 @@ def select_faces_pyside6(faces_per_piece, lines=None, assembled=None):
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)    
     app.setStyleSheet("""
         QDialog { background: #fafafa; }
         QLabel { color: #222; font-size: 13px; }
@@ -4014,6 +4071,7 @@ def ask_pdf_layers(layers):
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)    
     dlg = LayerDialog()
     fit_dialog_on_screen(dlg)
     if dlg.exec() != QDialog.Accepted:
@@ -4516,6 +4574,7 @@ def resolve_piece_lines(selected):
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)    
     dlg = PickLinesDialog(entries)
     fit_dialog_on_screen(dlg)
     if dlg.exec() != QDialog.Accepted:
@@ -4840,6 +4899,7 @@ def preview_final_pieces(selected):
             self.reject()              
 
     app = QApplication.instance() or QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
 
     n = len(fabrics)
@@ -4847,11 +4907,17 @@ def preview_final_pieces(selected):
     while fi < n:
         print(f"  preview: build dialog fabric {fi + 1}/{n}…", flush=True)
         dlg = PreviewDialog(fabrics[fi], fi, n)
-        print("  preview: before fit", flush=True)
-        try:
-            fit_dialog_on_screen(dlg)
-        except Exception as e:
-            print(f"  fit_dialog_on_screen: {e}", flush=True)
+
+        # fit_dialog_on_screen has native-crashed on Windows; skip for stability
+        print("  preview: skip fit_dialog_on_screen", flush=True)
+
+        app = QApplication.instance()
+        print(
+            f"  preview: screens={len(app.screens()) if app else 'no-app'} "
+            f"primary={app.primaryScreen() if app else None} "
+            f"quitOnLast={app.quitOnLastWindowClosed() if app else None}",
+            flush=True,
+        )
         print("  preview: before exec", flush=True)
         result = dlg.exec()
         print(
@@ -4889,6 +4955,7 @@ def show_landing_and_pick_pdf() -> Path | None:
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
+    app.setQuitOnLastWindowClosed(False)    
 
     class LandingDialog(QDialog):
         def __init__(self):
@@ -4977,6 +5044,18 @@ def main():
         help="Run step 1.5 only if segment count >= this (default 1500)",
     )    
     args = parser.parse_args()
+
+    # Keep process alive across successive modal dialogs (Windows-critical)
+    import sys
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+    print(
+        f"  Qt app ready, screens={len(app.screens())}, "
+        f"quitOnLastWindowClosed={app.quitOnLastWindowClosed()}",
+        flush=True,
+    )
 
     if args.pdf is None or not args.pdf.is_file():
         chosen = show_landing_and_pick_pdf()
