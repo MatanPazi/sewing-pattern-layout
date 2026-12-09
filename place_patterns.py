@@ -128,9 +128,9 @@ def grain_angle_deg(piece: dict) -> float | None:
 
 
 def allowed_rotations(has_grain: bool, directional: bool) -> list[float]:
+    if directional:
+        return [0.0]
     if has_grain:
-        if directional:
-            return [0.0]
         return [0.0, 180.0]
     return [i * 45.0 for i in range(8)]
 
@@ -145,6 +145,30 @@ def orient_grain_to_length(poly: Polygon, angle_deg: float | None) -> Polygon:
     delta = 90.0 - float(angle_deg)
     return rotate(poly, delta, origin="centroid", use_radians=False)
 
+def orient_up_to_length(
+    poly: Polygon,
+    up_angle_deg: float | None,
+    grain_angle: float | None,
+) -> Polygon:
+    """After grain → +Y, resolve 180° using text-up. No grain: orient by text alone."""
+    if up_angle_deg is None:
+        return poly
+    if grain_angle is None:
+        delta = 90.0 - float(up_angle_deg)
+        return rotate(poly, delta, origin="centroid", use_radians=False)
+
+    grain_delta = 90.0 - float(grain_angle)
+    aligned = float(up_angle_deg) + grain_delta
+    error = (aligned - 90.0 + 180.0) % 360.0 - 180.0
+    if abs(error) <= 25.0:
+        return poly
+    if abs(abs(error) - 180.0) <= 25.0:
+        return rotate(poly, 180.0, origin="centroid", use_radians=False)
+    print(
+        f"  WARNING: text up vs grain mismatch ({error:.1f} deg); keeping grain",
+        flush=True,
+    )
+    return poly
 
 def mirror_across_y(poly: Polygon) -> Polygon:
     """Reflect across a vertical line through the centroid (length axis)."""
@@ -181,6 +205,10 @@ def build_instances(fabric: dict, units_per_cm: float) -> list[dict]:
         g_angle = grain_angle_deg(piece)
         has_grain = g_angle is not None
         base = orient_grain_to_length(poly_cm, g_angle)
+        if directional:
+            up_angle = piece.get("up_angle_deg")
+            if up_angle is not None:
+                base = orient_up_to_length(base, float(up_angle), g_angle)
         base_axes = []
         for ax in (piece.get("fold_axes") or []):
             if len(ax) < 4:
@@ -197,7 +225,7 @@ def build_instances(fabric: dict, units_per_cm: float) -> list[dict]:
         n_copies = max(1, int(piece.get("copies") or 1))
 
         for c in range(n_copies):
-            mirrored = (c % 2 == 1)
+            mirrored = (c % 2 == 1) and not directional
             instances.append({
                 "piece_index": pi,
                 "copy_index": c,
