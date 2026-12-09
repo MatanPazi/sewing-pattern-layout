@@ -1951,6 +1951,11 @@ def step_write_selected(selected, out_dir: Path, stem: str):
                 "bbox": [float(x) for x in (p.get("bbox") or ())],
                 "selected_faces": p.get("selected_faces") or [],
                 "points": [[float(x), float(y)] for x, y in (p.get("points") or [])],
+                "up_angle_deg": p.get("up_angle_deg"),
+                "up_source": p.get("up_source"),
+                "up_confidence": p.get("up_confidence", 0.0),
+                "up_flipped": bool(p.get("up_flipped", False)),
+                "detected_text": p.get("detected_text") or [],
             })
         payload.append({
             "name": fab["name"],
@@ -4697,6 +4702,13 @@ def detect_piece_text_orientation(piece, text_spans):
         up = sp.get("up") or [0.0, -1.0]
         ux, uy = float(up[0]), float(up[1])
         w = max(float(sp.get("size") or 1.0), 0.5) * max(len(sp.get("text") or ""), 1)
+        raw = (sp.get("text") or "").strip()
+        if not raw:
+            continue
+        # Grain/fold captions often run along the grain (vertical); they bias "up"
+        low = raw.lower()
+        if "grainline" in low or low in ("fold", "fold / grainline") or "fold / grain" in low:
+            continue        
         vx += ux * w
         vy += uy * w
         wsum += w
@@ -4765,6 +4777,237 @@ def attach_text_orientation(selected, text_spans):
                 f"texts={texts[:3]!r}",
                 flush=True,
             )
+
+def review_piece_orientations(selected):
+    """
+    Directional fabrics: show cut outlines with UP arrow (arrowhead = up).
+    Each piece is rotated for display so up is screen-up. Click to flip 180°.
+    Returns False if cancelled.
+    """
+    import sys
+    from PySide6.QtCore import Qt, QLineF, QPointF
+    from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF
+    from PySide6.QtWidgets import (
+        QApplication, QDialog, QFrame, QGraphicsLineItem, QGraphicsPolygonItem,
+        QGraphicsScene, QGraphicsView, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+    )
+    from shapely.geometry import Polygon
+    from shapely.affinity import translate as shp_translate, rotate as shp_rotate
+
+    jobs = []
+    for fab in selected.get("fabrics") or []:
+        if not fab.get("directional"):
+            continue
+        pieces = [p for p in (fab.get("pieces") or []) if len(p.get("points") or []) >= 3]
+        if pieces:
+            jobs.append((fab, pieces))
+    if not jobs:
+        return True
+
+    def add_up_arrow(scene, cx, cy, length, color="#e31a1c"):
+        """Vertical arrow; head points screen-up (negative Y)."""
+        pen = QPen(QColor(color))
+        pen.setCosmetic(True)
+        pen.setWidthF(3.0)
+        top = cy - length * 0.45
+        bot = cy + length * 0.35
+        shaft = QGraphicsLineItem(QLineF(cx, bot, cx, top))
+        shaft.setPen(pen)
+        shaft.setZValue(5)
+        shaft.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        scene.addItem(shaft)
+        head_len = max(14.0, length * 0.22)
+        head = QGraphicsPolygonItem(QPolygonF([
+            QPointF(cx, top - head_len * 0.15),
+            QPointF(cx - head_len * 0.45, top + head_len * 0.85),
+            QPointF(cx + head_len * 0.45, top + head_len * 0.85),
+        ]))
+        head.setBrush(QBrush(QColor(color)))
+        head.setPen(QPen(Qt.PenStyle.NoPen))
+        head.setZValue(6)
+        head.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        scene.addItem(head)
+
+    class OrientView(QGraphicsView):
+        def __init__(self, scene):
+            super().__init__(scene)
+            self.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self.setFrameShape(QFrame.Shape.NoFrame)
+            self.setBackgroundBrush(QColor("#f3f3f3"))
+            self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+            self._panning = False
+            self._pan = None
+
+        def wheelEvent(self, e):
+            f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+            self.scale(f, f)
+
+        def mousePressEvent(self, e):
+            if e.button() == Qt.MouseButton.LeftButton:
+                it = self.itemAt(e.pos())
+                if it is not None and getattr(it, "_piece", None) is not None:
+                    super().mousePressEvent(e)
+                    return
+                self._panning = True
+                self._pan = e.pos()
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                e.accept()
+                return
+            super().mousePressEvent(e)
+
+        def mouseMoveEvent(self, e):
+            if self._panning and self._pan is not None:
+                d = e.pos() - self._pan
+                self._pan = e.pos()
+                self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - d.x())
+                self.verticalScrollBar().setValue(self.verticalScrollBar().value() - d.y())
+                return
+            super().mouseMoveEvent(e)
+
+        def mouseReleaseEvent(self, e):
+            if self._panning:
+                self._panning = False
+                self._pan = None
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                e.accept()
+                return
+            super().mouseReleaseEvent(e)
+
+    class OrientDialog(QDialog):
+        def __init__(self, fab, pieces):
+            super().__init__()
+            self._fab = fab
+            self._pieces = pieces
+            self.setWindowTitle(f"Orientation – {fab.get('name', 'fabric')} (directional)")
+            self.resize(1100, 750)
+
+            self._scene = QGraphicsScene(self)
+            self._view = OrientView(self._scene)
+
+            hint = QLabel(
+                f"“{fab.get('name', '')}” is directional — same garment UP on every piece.\n"
+                "Arrowhead = UP. Click a piece to flip 180°. Drag empty area to pan, wheel to zoom."
+            )
+            hint.setWordWrap(True)
+            cont = QPushButton("Continue")
+            cont.setObjectName("approve")
+            cancel = QPushButton("Cancel")
+            cont.clicked.connect(self.accept)
+            cancel.clicked.connect(self.reject)
+            row = QHBoxLayout()
+            row.addStretch(1)
+            row.addWidget(cancel)
+            row.addWidget(cont)
+            lay = QVBoxLayout(self)
+            lay.addWidget(hint)
+            lay.addWidget(self._view, 1)
+            lay.addLayout(row)
+
+            self._rebuild_scene()
+
+        def _rebuild_scene(self):
+            self._scene.clear()
+            gap = 50.0
+            cursor_x = 0.0
+            row_y = 0.0
+            row_h = 0.0
+
+            class PiecePoly(QGraphicsPolygonItem):
+                def __init__(self, piece, poly_pts, on_flip):
+                    super().__init__(
+                        QPolygonF([QPointF(float(x), float(y)) for x, y in poly_pts])
+                    )
+                    self._piece = piece
+                    self._on_flip = on_flip
+                    fill = QColor("#4c78a8")
+                    fill.setAlpha(140)
+                    self.setBrush(QBrush(fill))
+                    pen = QPen(QColor(0, 0, 0))
+                    pen.setCosmetic(True)
+                    pen.setWidthF(2.0)
+                    self.setPen(pen)
+                    self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
+                    self.setZValue(1)
+
+                def mousePressEvent(self, e):
+                    if e.button() != Qt.MouseButton.LeftButton:
+                        return super().mousePressEvent(e)
+                    ang = self._piece.get("up_angle_deg")
+                    if ang is None:
+                        ang = -90.0
+                    ang = (float(ang) + 180.0) % 360.0
+                    if ang > 180.0:
+                        ang -= 360.0
+                    self._piece["up_angle_deg"] = ang
+                    self._piece["up_flipped"] = not bool(self._piece.get("up_flipped", False))
+                    self._piece["up_source"] = "user"
+                    self._on_flip()
+                    e.accept()
+
+            for p in self._pieces:
+                pts = p.get("points") or []
+                try:
+                    poly = Polygon([(float(x), float(y)) for x, y in pts])
+                    if not poly.is_valid:
+                        poly = poly.buffer(0)
+                except Exception:
+                    continue
+                if poly.is_empty:
+                    continue
+
+                ang = p.get("up_angle_deg")
+                if ang is None:
+                    ang = -90.0
+                # Rotate so PDF-up becomes screen-up (angle -90° in scene)
+                rot = -90.0 - float(ang)
+                poly = shp_rotate(poly, rot, origin="centroid", use_radians=False)
+
+                minx, miny, maxx, maxy = poly.bounds
+                w, h = maxx - minx, maxy - miny
+                if cursor_x > 0 and cursor_x + w > 4500:
+                    row_y += row_h + gap
+                    cursor_x = 0.0
+                    row_h = 0.0
+                moved = shp_translate(poly, xoff=cursor_x - minx, yoff=row_y - miny)
+                poly_pts = list(moved.exterior.coords)
+                cx = sum(pt[0] for pt in poly_pts) / len(poly_pts)
+                cy = sum(pt[1] for pt in poly_pts) / len(poly_pts)
+                diag = math.hypot(w, h) or 100.0
+
+                self._scene.addItem(PiecePoly(p, poly_pts, self._rebuild_scene))
+                add_up_arrow(self._scene, cx, cy, 0.28 * diag)
+
+                cursor_x += w + gap
+                row_h = max(row_h, h)
+
+            if self._scene.items():
+                self._scene.setSceneRect(
+                    self._scene.itemsBoundingRect().adjusted(-40, -40, 40, 40)
+                )
+            try:
+                self._view.fitInView(
+                    self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio
+                )
+            except Exception:
+                pass
+
+        def showEvent(self, event):
+            super().showEvent(event)
+            try:
+                self._view.fitInView(
+                    self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio
+                )
+            except Exception:
+                pass
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyle("Fusion")
+    for fab, pieces in jobs:
+        dlg = OrientDialog(fab, pieces)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+    return True
 
 def preview_final_pieces(selected):
     """
@@ -5368,6 +5611,13 @@ def main():
         orient_spans += list(getattr(page_lines, "text_spans", None) or [])
         print(f"  orient using {len(orient_spans)} text spans", flush=True)
         attach_text_orientation(selected, orient_spans)
+
+        print("\n=== Orientation review (directional) ===", flush=True)
+        if not review_piece_orientations(selected):
+            print("Orientation review cancelled – nothing written.")
+            pattern_doc.close()
+            instr_doc.close()
+            return
 
         print("\n=== Final cut outlines (after folds) ===")
         preview_result = preview_final_pieces(selected)
