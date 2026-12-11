@@ -4667,14 +4667,58 @@ def expand_folds_in_selection(selected, parallel_dot_min=0.92):
 
     return selected
 
-def detect_piece_text_orientation(piece, text_spans):
+def _normalize_name_hint(s: str) -> str:
+    import re
+    s = (s or "")
+    s = re.sub(r"([a-z])([A-Z])", r"\1 \2", s)
+    s = re.sub(r"([A-Za-z])(\d)", r"\1 \2", s)
+    s = re.sub(r"(\d)([A-Za-z])", r"\1 \2", s)
+    s = s.lower()
+    for ch in ("_", "-", ".", "(", ")", "[", "]", "/", "\\"):
+        s = s.replace(ch, " ")
+    drop = {
+        "a0", "a1", "a2", "a3", "a4", "pdf", "print", "shop", "copy",
+        "copyshop", "format", "pattern", "pieces", "piece", "layer",
+        "assembled", "final",
+    }
+    return " ".join(p for p in s.split() if p and p not in drop)
+
+
+def _compact_name(s: str) -> str:
+    """Letters+digits only, lower — PDFTitleName vs 'pdf title name'."""
+    import re
+    return re.sub(r"[^a-z0-9]", "", _normalize_name_hint(s))
+
+
+def _name_match_score(text: str, hints: list[str]) -> float:
+    ct = _compact_name(text)
+    if len(ct) < 3:
+        return 0.0
+    best = 0.0
+    for h in hints or []:
+        ch = _compact_name(h)
+        if len(ch) < 3:
+            continue
+        if ct == ch or ct in ch or ch in ct:
+            best = max(best, 1.0)
+            continue
+        # token overlap after normalize
+        tt = set(_normalize_name_hint(text).split())
+        ht = set(_normalize_name_hint(h).split())
+        if ht and len(tt & ht) / len(ht) >= 0.5:
+            best = max(best, 0.75)
+    return best
+
+
+def detect_piece_text_orientation(piece, text_spans, name_hints=None):
     """
-    Consensus text-up inside a piece polygon.
-    Returns (angle_deg, confidence, matching_texts) or (None, 0.0, []).
-    angle_deg = atan2(uy, ux) in PDF coords (y down); horizontal LTR ≈ -90°.
+    1) Pattern/PDF name text inside the piece → up
+    2) Else largest-font text → up
+    3) Else None (caller uses grain ⊥ 90° / default)
     """
     from shapely.geometry import Polygon, Point
 
+    name_hints = [h for h in (name_hints or []) if h]
     pts = piece.get("points") or []
     if len(pts) < 3:
         return None, 0.0, []
@@ -4687,8 +4731,7 @@ def detect_piece_text_orientation(piece, text_spans):
     if poly is None or poly.is_empty:
         return None, 0.0, []
 
-    vx = vy = wsum = 0.0
-    matching = []
+    candidates = []
     for sp in text_spans or []:
         origin = sp.get("origin")
         if not origin or len(origin) < 2:
@@ -4699,42 +4742,89 @@ def detect_piece_text_orientation(piece, text_spans):
                 continue
         except Exception:
             continue
-        up = sp.get("up") or [0.0, -1.0]
-        ux, uy = float(up[0]), float(up[1])
-        w = max(float(sp.get("size") or 1.0), 0.5) * max(len(sp.get("text") or ""), 1)
         raw = (sp.get("text") or "").strip()
         if not raw:
             continue
-        # Grain/fold captions often run along the grain (vertical); they bias "up"
         low = raw.lower()
-        if "grainline" in low or low in ("fold", "fold / grainline") or "fold / grain" in low:
-            continue        
-        vx += ux * w
-        vy += uy * w
-        wsum += w
-        matching.append(sp.get("text") or "")
+        if "grainline" in low or "grain line" in low:
+            continue
+        if "fold / grain" in low:
+            continue
+        up = sp.get("up") or [0.0, -1.0]
+        try:
+            ux, uy = float(up[0]), float(up[1])
+        except Exception:
+            continue
+        ul = math.hypot(ux, uy)
+        if ul < 1e-9:
+            continue
+        ux, uy = ux / ul, uy / ul
+        try:
+            size = float(sp.get("size") or 0.0)
+        except Exception:
+            size = 0.0
+        candidates.append({
+            "text": raw,
+            "ux": ux,
+            "uy": uy,
+            "size": size,
+            "name_sc": _name_match_score(raw, name_hints),
+        })
 
-    if wsum <= 0:
+    if not candidates:
         return None, 0.0, []
-    L = math.hypot(vx, vy)
-    if L < 1e-9:
-        return None, 0.0, []
-    ux, uy = vx / L, vy / L
-    angle = math.degrees(math.atan2(uy, ux))
-    conf = min(1.0, wsum / 50.0)
-    return float(angle), float(conf), matching[:12]
 
+    def consensus(cands):
+        vx = vy = wsum = 0.0
+        texts = []
+        for c in cands:
+            w = max(c["size"], 0.5) * max(len(c["text"]), 1)
+            vx += c["ux"] * w
+            vy += c["uy"] * w
+            wsum += w
+            texts.append(c["text"])
+        if wsum <= 0:
+            return None, 0.0, []
+        L = math.hypot(vx, vy)
+        if L < 1e-9:
+            return None, 0.0, []
+        angle = math.degrees(math.atan2(vy / L, vx / L))
+        conf = min(1.0, wsum / 40.0)
+        return float(angle), float(conf), texts[:12]
 
-def attach_text_orientation(selected, text_spans):
+    # 1) PDF / pattern name
+    named = [c for c in candidates if c["name_sc"] >= 0.5]
+    if named:
+        angle, conf, texts = consensus(named)
+        if angle is not None:
+            return angle, min(1.0, conf + 0.2), texts
+
+    # 2) Largest font — only if there is a clear larger size
+    sizes = [c["size"] for c in candidates]
+    max_size = max(sizes)
+    min_size = min(sizes)
+    if max_size > 0.5 and max_size > min_size * 1.05:
+        band = [c for c in candidates if c["size"] >= 0.9 * max_size]
+        angle, conf, texts = consensus(band)
+        if angle is not None:
+            return angle, conf, texts
+
+    # 3) all same size (or no clear max) → let caller use grain ⊥
+    return None, 0.0, []
+
+def attach_text_orientation(selected, text_spans, name_hints=None):
     """
     Set up_angle_deg / up_source / up_confidence / up_flipped on pieces
     of directional fabrics. Grain is a provisional fallback (180° ambiguous).
     """
+    name_hints = list(name_hints or [])
     for fab in selected.get("fabrics") or []:
         if not fab.get("directional"):
             continue
         for piece in fab.get("pieces") or []:
-            angle, conf, texts = detect_piece_text_orientation(piece, text_spans)
+            angle, conf, texts = detect_piece_text_orientation(
+                piece, text_spans, name_hints=name_hints,
+            )
             source = "text"
             if angle is None or conf < 0.15:
                 angle = None
@@ -4742,29 +4832,36 @@ def attach_text_orientation(selected, text_spans):
                 texts = []
 
             if angle is None:
+                # Perpendicular to grain axis (grain is undirected; pick one side)
+                grain_dx = grain_dy = None
                 for line in piece.get("lines") or []:
                     if line.get("type") != "grain":
                         continue
                     d = line.get("direction")
                     if d and len(d) >= 2:
-                        dx, dy = float(d[0]), float(d[1])
+                        grain_dx, grain_dy = float(d[0]), float(d[1])
                     else:
                         eps = line.get("endpoints") or []
-                        if len(eps) < 2:
-                            continue
-                        dx = float(eps[1][0]) - float(eps[0][0])
-                        dy = float(eps[1][1]) - float(eps[0][1])
-                    if math.hypot(dx, dy) < 1e-9:
-                        continue
-                    angle = math.degrees(math.atan2(dy, dx))
-                    source = "grain"
-                    conf = 0.25
-                    break
-
-            if angle is None:
-                angle = -90.0  # page up in PDF coords
-                source = "default"
-                conf = 0.0
+                        if len(eps) >= 2:
+                            grain_dx = float(eps[1][0]) - float(eps[0][0])
+                            grain_dy = float(eps[1][1]) - float(eps[0][1])
+                    if grain_dx is not None and math.hypot(grain_dx, grain_dy) > 1e-9:
+                        break
+                    grain_dx = grain_dy = None
+                if grain_dx is not None:
+                    # +90° from grain direction
+                    gl = math.hypot(grain_dx, grain_dy)
+                    gx, gy = grain_dx / gl, grain_dy / gl
+                    ux, uy = -gy, gx  # rotate grain by +90°
+                    angle = math.degrees(math.atan2(uy, ux))
+                    source = "grain_perp"
+                    conf = 0.2
+                    texts = []
+                else:
+                    angle = -90.0
+                    source = "default"
+                    conf = 0.0
+                    texts = []
 
             piece["up_angle_deg"] = float(angle)
             piece["up_source"] = source
@@ -4886,7 +4983,7 @@ def review_piece_orientations(selected):
 
             hint = QLabel(
                 f"“{fab.get('name', '')}” is directional — same garment UP on every piece.\n"
-                "Arrowhead = UP. Click a piece to flip 180°. Drag empty area to pan, wheel to zoom."
+                "Arrowhead = UP. Click a piece to rotate 90°. Drag empty area to pan, wheel to zoom."
             )
             hint.setWordWrap(True)
             cont = QPushButton("Continue")
@@ -4935,13 +5032,16 @@ def review_piece_orientations(selected):
                     ang = self._piece.get("up_angle_deg")
                     if ang is None:
                         ang = -90.0
-                    ang = (float(ang) + 180.0) % 360.0
+                    ang = (float(ang) + 90.0) % 360.0
                     if ang > 180.0:
                         ang -= 360.0
                     self._piece["up_angle_deg"] = ang
-                    self._piece["up_flipped"] = not bool(self._piece.get("up_flipped", False))
                     self._piece["up_source"] = "user"
-                    self._on_flip()
+                    # optional: count clicks
+                    self._piece["up_rotate_quarter_turns"] = int(
+                        self._piece.get("up_rotate_quarter_turns") or 0
+                    ) + 1
+                    self._on_flip()  # rebuild scene (rename later if you want)
                     e.accept()
 
             for p in self._pieces:
@@ -5609,8 +5709,19 @@ def main():
         print("\n=== Text orientation (auto) ===", flush=True)
         orient_spans = list(getattr(page, "text_spans", None) or [])
         orient_spans += list(getattr(page_lines, "text_spans", None) or [])
-        print(f"  orient using {len(orient_spans)} text spans", flush=True)
-        attach_text_orientation(selected, orient_spans)
+        # Hints from file name, e.g. "rocky_mountain_a0_format_..." → "rocky mountain"
+        stem_hint = _normalize_name_hint(args.pdf.stem)
+        name_hints = []
+        if stem_hint:
+            name_hints.append(stem_hint)
+            # also individual long tokens: "rocky", "mountain"
+            name_hints.extend(t for t in stem_hint.split() if len(t) >= 4)
+        print(
+            f"  orient using {len(orient_spans)} text spans; "
+            f"name_hints={name_hints!r}",
+            flush=True,
+        )
+        attach_text_orientation(selected, orient_spans, name_hints=name_hints)
 
         print("\n=== Orientation review (directional) ===", flush=True)
         if not review_piece_orientations(selected):
