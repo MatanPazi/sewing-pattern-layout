@@ -5592,7 +5592,7 @@ def main():
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--min-seg-length", type=float, default=2.0)
     parser.add_argument("--max-extension", type=float, default=15.0)
-    parser.add_argument("--join-radius", type=float, default=7.0)
+    parser.add_argument("--join-radius", type=float, default=3.0)
     parser.add_argument("--path-snap-radius", type=float, default=2.0)
     parser.add_argument("--snap-tol", type=float, default=0.1)
     parser.add_argument("--min-face-area", type=float, default=400.0)
