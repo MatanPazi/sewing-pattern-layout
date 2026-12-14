@@ -4712,36 +4712,42 @@ def _name_match_score(text: str, hints: list[str]) -> float:
 
 def detect_piece_text_orientation(piece, text_spans, name_hints=None):
     """
-    1) Pattern/PDF name text inside the piece → up
-    2) Else largest-font text → up
-    3) Else None (caller uses grain ⊥ 90° / default)
-    """
-    from shapely.geometry import Polygon, Point
+    Spans must already belong to this piece only.
 
+    Garment-up from text is only trusted when the title baseline is
+    roughly perpendicular to the grain (label written "across" the piece).
+    If text runs along the grain, glyph-up is sideways — return None so
+    caller uses grain for the up *axis*.
+
+    Priority:
+      1) name match with text ⊥ grain (or no grain)
+      2) largest-font with text ⊥ grain (or no grain)
+      3) None → grain / default in attach_text_orientation
+    """
     name_hints = [h for h in (name_hints or []) if h]
-    pts = piece.get("points") or []
-    if len(pts) < 3:
-        return None, 0.0, []
-    try:
-        poly = Polygon([(float(x), float(y)) for x, y in pts])
-        if not poly.is_valid:
-            poly = poly.buffer(0)
-    except Exception:
-        return None, 0.0, []
-    if poly is None or poly.is_empty:
-        return None, 0.0, []
+
+    # Grain unit axis (undirected)
+    grain = None
+    for line in piece.get("lines") or []:
+        if line.get("type") != "grain":
+            continue
+        d = line.get("direction")
+        if d and len(d) >= 2:
+            gx, gy = float(d[0]), float(d[1])
+        else:
+            eps = line.get("endpoints") or []
+            if len(eps) < 2:
+                continue
+            gx = float(eps[1][0]) - float(eps[0][0])
+            gy = float(eps[1][1]) - float(eps[0][1])
+        gl = math.hypot(gx, gy)
+        if gl < 1e-9:
+            continue
+        grain = (gx / gl, gy / gl)
+        break
 
     candidates = []
     for sp in text_spans or []:
-        origin = sp.get("origin")
-        if not origin or len(origin) < 2:
-            continue
-        try:
-            pt = Point(float(origin[0]), float(origin[1]))
-            if not (poly.contains(pt) or poly.buffer(3.0).contains(pt)):
-                continue
-        except Exception:
-            continue
         raw = (sp.get("text") or "").strip()
         if not raw:
             continue
@@ -4759,71 +4765,170 @@ def detect_piece_text_orientation(piece, text_spans, name_hints=None):
         if ul < 1e-9:
             continue
         ux, uy = ux / ul, uy / ul
+
+        d = sp.get("dir") or [1.0, 0.0]
+        try:
+            dx, dy = float(d[0]), float(d[1])
+        except Exception:
+            dx, dy = 1.0, 0.0
+        dl = math.hypot(dx, dy) or 1.0
+        dx, dy = dx / dl, dy / dl
+
         try:
             size = float(sp.get("size") or 0.0)
         except Exception:
             size = 0.0
+
+        # |dir · grain| low → text written across the piece (good)
+        if grain is not None:
+            along_grain = abs(dx * grain[0] + dy * grain[1])
+            across = 1.0 - along_grain  # 1 = perpendicular, 0 = parallel
+        else:
+            along_grain = 0.0
+            across = 1.0
+
         candidates.append({
             "text": raw,
             "ux": ux,
             "uy": uy,
+            "dx": dx,
+            "dy": dy,
             "size": size,
             "name_sc": _name_match_score(raw, name_hints),
+            "across": across,
+            "along_grain": along_grain,
         })
 
     if not candidates:
         return None, 0.0, []
 
-    def consensus(cands):
-        vx = vy = wsum = 0.0
-        texts = []
-        for c in cands:
-            w = max(c["size"], 0.5) * max(len(c["text"]), 1)
-            vx += c["ux"] * w
-            vy += c["uy"] * w
-            wsum += w
-            texts.append(c["text"])
-        if wsum <= 0:
-            return None, 0.0, []
-        L = math.hypot(vx, vy)
-        if L < 1e-9:
-            return None, 0.0, []
-        angle = math.degrees(math.atan2(vy / L, vx / L))
-        conf = min(1.0, wsum / 40.0)
-        return float(angle), float(conf), texts[:12]
+    def angle_of(c):
+        return math.degrees(math.atan2(c["uy"], c["ux"]))
 
-    # 1) PDF / pattern name
-    named = [c for c in candidates if c["name_sc"] >= 0.5]
+    # Only trust glyph-up when text is clearly across the grain
+    ACROSS_MIN = 0.55  # reject mostly-along-grain titles
+
+    def usable(cands):
+        return [c for c in cands if c["across"] >= ACROSS_MIN]
+
+    # 1) Name, across grain
+    named = usable([c for c in candidates if c["name_sc"] >= 0.5])
     if named:
-        angle, conf, texts = consensus(named)
-        if angle is not None:
-            return angle, min(1.0, conf + 0.2), texts
+        best = max(named, key=lambda c: (c["name_sc"], c["across"], c["size"], len(c["text"])))
+        print(
+            f"    text-up from name {best['text']!r} across={best['across']:.2f} "
+            f"angle={angle_of(best):.1f}",
+            flush=True,
+        )
+        return float(angle_of(best)), min(1.0, 0.7 + 0.3 * best["name_sc"]), [best["text"]]
 
-    # 2) Largest font — only if there is a clear larger size
-    sizes = [c["size"] for c in candidates]
-    max_size = max(sizes)
-    min_size = min(sizes)
-    if max_size > 0.5 and max_size > min_size * 1.05:
-        band = [c for c in candidates if c["size"] >= 0.9 * max_size]
-        angle, conf, texts = consensus(band)
-        if angle is not None:
-            return angle, conf, texts
+    # 2) Largest font, across grain
+    pool = usable(candidates)
+    if pool:
+        max_size = max(c["size"] for c in pool)
+        min_size = min(c["size"] for c in candidates)
+        if max_size > 0.5 and (max_size > min_size * 1.05 or grain is None):
+            band = [c for c in pool if c["size"] >= 0.9 * max_size]
+            best = max(band, key=lambda c: (c["size"], c["across"], len(c["text"])))
+            print(
+                f"    text-up from font {best['text']!r} across={best['across']:.2f} "
+                f"angle={angle_of(best):.1f}",
+                flush=True,
+            )
+            return float(angle_of(best)), 0.6, [best["text"]]
 
-    # 3) all same size (or no clear max) → let caller use grain ⊥
+    # Name exists but only along-grain → do not use glyph-up
+    if any(c["name_sc"] >= 0.5 for c in candidates):
+        print(
+            "    name text present but along grain — defer to grain axis",
+            flush=True,
+        )
     return None, 0.0, []
+
+
+def _piece_polygon(piece):
+    from shapely.geometry import Polygon
+    pts = piece.get("points") or []
+    if len(pts) < 3:
+        return None
+    try:
+        poly = Polygon([(float(x), float(y)) for x, y in pts])
+        if not poly.is_valid:
+            poly = poly.buffer(0)
+    except Exception:
+        return None
+    if poly is None or poly.is_empty:
+        return None
+    return poly
+
+
+def assign_spans_to_pieces(pieces, text_spans):
+    """
+    Each span goes to at most one piece: the containing piece with
+    smallest area (tightest outline). No sharing across outlines.
+    Returns list of span-lists, parallel to pieces.
+    """
+    from shapely.geometry import Point
+
+    polys = []
+    for piece in pieces:
+        poly = _piece_polygon(piece)
+        polys.append(poly)
+
+    pools = [[] for _ in pieces]
+
+    for sp in text_spans or []:
+        origin = sp.get("origin")
+        if not origin or len(origin) < 2:
+            continue
+        try:
+            pt = Point(float(origin[0]), float(origin[1]))
+        except Exception:
+            continue
+
+        best_i = None
+        best_area = float("inf")
+        for i, poly in enumerate(polys):
+            if poly is None:
+                continue
+            try:
+                # strict inside only — no buffer (avoids stealing neighbors' labels)
+                if not poly.contains(pt):
+                    continue
+            except Exception:
+                continue
+            a = float(poly.area)
+            if a < best_area:
+                best_area = a
+                best_i = i
+
+        if best_i is not None:
+            pools[best_i].append(sp)
+
+    return pools
+
 
 def attach_text_orientation(selected, text_spans, name_hints=None):
     """
-    Set up_angle_deg / up_source / up_confidence / up_flipped on pieces
-    of directional fabrics. Grain is a provisional fallback (180° ambiguous).
+    1) Assign each text span to at most one piece
+    2) Per piece: name → largest font → grain ⊥ 90° → default
     """
     name_hints = list(name_hints or [])
     for fab in selected.get("fabrics") or []:
         if not fab.get("directional"):
             continue
-        for piece in fab.get("pieces") or []:
+        pieces = fab.get("pieces") or []
+        pools = assign_spans_to_pieces(pieces, text_spans)
+
+        for piece, pool in zip(pieces, pools):
+            print(
+                f"  piece src={piece.get('source_piece')} "
+                f"assigned_spans={len(pool)} "
+                f"sample={[ (s.get('text') or '')[:40] for s in pool[:5] ]!r}",
+                flush=True,
+            )
             angle, conf, texts = detect_piece_text_orientation(
-                piece, text_spans, name_hints=name_hints,
+                piece, pool, name_hints=name_hints,
             )
             source = "text"
             if angle is None or conf < 0.15:
@@ -4832,7 +4937,6 @@ def attach_text_orientation(selected, text_spans, name_hints=None):
                 texts = []
 
             if angle is None:
-                # Perpendicular to grain axis (grain is undirected; pick one side)
                 grain_dx = grain_dy = None
                 for line in piece.get("lines") or []:
                     if line.get("type") != "grain":
@@ -4849,13 +4953,16 @@ def attach_text_orientation(selected, text_spans, name_hints=None):
                         break
                     grain_dx = grain_dy = None
                 if grain_dx is not None:
-                    # +90° from grain direction
+                    # Garment up along grain axis. Sign is ambiguous (±);
+                    # pick the direction closer to page-up (0, -1) as default.
                     gl = math.hypot(grain_dx, grain_dy)
                     gx, gy = grain_dx / gl, grain_dy / gl
-                    ux, uy = -gy, gx  # rotate grain by +90°
-                    angle = math.degrees(math.atan2(uy, ux))
-                    source = "grain_perp"
-                    conf = 0.2
+                    # page-up in y-down coords
+                    if gx * 0.0 + gy * (-1.0) < 0:
+                        gx, gy = -gx, -gy
+                    angle = math.degrees(math.atan2(gy, gx))
+                    source = "grain"
+                    conf = 0.25
                     texts = []
                 else:
                     angle = -90.0
@@ -4874,6 +4981,8 @@ def attach_text_orientation(selected, text_spans, name_hints=None):
                 f"texts={texts[:3]!r}",
                 flush=True,
             )
+
+
 
 def review_piece_orientations(selected):
     """
