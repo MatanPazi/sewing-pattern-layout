@@ -4608,6 +4608,11 @@ def expand_folds_in_selection(selected, parallel_dot_min=0.92):
             grains = [ln for ln in (p.get("lines") or []) if ln.get("type") == "grain"]
             pts = p.get("points") or []
             fold_axes = []
+            # PDF-faithful outline for text assignment (before mirror)
+            if "pre_fold_points" not in p:
+                p["pre_fold_points"] = [
+                    [float(x), float(y)] for x, y in pts
+                ] if pts else []
 
             if folds and len(pts) >= 3:
                 poly = Polygon([(float(x), float(y)) for x, y in pts])
@@ -4846,9 +4851,12 @@ def detect_piece_text_orientation(piece, text_spans, name_hints=None):
     return None, 0.0, []
 
 
-def _piece_polygon(piece):
+def _piece_polygon(piece, prefer_pre_fold=True):
     from shapely.geometry import Polygon
-    pts = piece.get("points") or []
+    if prefer_pre_fold and piece.get("pre_fold_points"):
+        pts = piece.get("pre_fold_points") or []
+    else:
+        pts = piece.get("points") or []
     if len(pts) < 3:
         return None
     try:
@@ -4982,12 +4990,140 @@ def attach_text_orientation(selected, text_spans, name_hints=None):
                 flush=True,
             )
 
+def _is_piece_number_text(text: str) -> bool:
+    t = (text or "").strip()
+    if not t or len(t) > 4:
+        return False
+    # 3, 13, A, A1, 2a
+    if t.isdigit():
+        return True
+    if len(t) <= 3 and any(c.isdigit() for c in t) and t.replace(" ", "").isalnum():
+        return True
+    if len(t) == 1 and t.isalpha():
+        return True
+    return False
 
 
-def review_piece_orientations(selected):
+def identity_spans_for_overlay(spans, name_hints=None, max_short_len=32):
+    """
+    Lean labels for UI:
+      - best PDF-name match(es), plus a piece number if any
+      - else largest-font short label(s) + number if any
+      - else number only if fonts are uniform
+    """
+    name_hints = name_hints or []
+    cands = []
+    for sp in spans or []:
+        raw = (sp.get("text") or "").strip()
+        if not raw:
+            continue
+        low = raw.lower()
+        if "grainline" in low or "fold / grain" in low:
+            continue
+        try:
+            size = float(sp.get("size") or 0.0)
+        except Exception:
+            size = 0.0
+        cands.append({
+            "sp": sp,
+            "text": raw,
+            "size": size,
+            "name_sc": _name_match_score(raw, name_hints),
+            "is_num": _is_piece_number_text(raw),
+            "short": len(raw) <= max_short_len,
+        })
+    if not cands:
+        return []
+
+    out = []
+    named = [c for c in cands if c["name_sc"] >= 0.5]
+    nums = [c for c in cands if c["is_num"]]
+
+    if named:
+        best_name = max(named, key=lambda c: (c["name_sc"], c["size"], len(c["text"])))
+        out.append(best_name["sp"])
+        if nums:
+            best_num = max(nums, key=lambda c: (c["size"], -len(c["text"])))
+            out.append(best_num["sp"])
+        return out
+
+    sizes = [c["size"] for c in cands]
+    max_size = max(sizes)
+    min_size = min(sizes)
+    uniform = max_size <= min_size * 1.05 + 1e-6
+
+    if not uniform and max_size > 0.5:
+        band = [c for c in cands if c["size"] >= 0.9 * max_size and c["short"] and not c["is_num"]]
+        if not band:
+            band = [c for c in cands if c["size"] >= 0.9 * max_size and c["short"]]
+        if band:
+            best = max(band, key=lambda c: (c["size"], len(c["text"])))
+            out.append(best["sp"])
+        if nums:
+            best_num = max(nums, key=lambda c: (c["size"], -len(c["text"])))
+            if not out or best_num["sp"] is not out[0]:
+                out.append(best_num["sp"])
+        return out
+
+    # Uniform font → number only
+    if nums:
+        best_num = max(nums, key=lambda c: (c["size"], -len(c["text"])))
+        return [best_num["sp"]]
+    return []
+
+def add_span_text_items(scene, spans, transform_xy, z=8):
+    """
+    Decorative text overlays. transform_xy(x, y) -> (x', y') in scene coords.
+    Optional: transform also rotates dir for approximate glyph angle.
+    """
+    from PySide6.QtCore import Qt, QPointF
+    from PySide6.QtGui import QBrush, QColor, QFont
+    from PySide6.QtWidgets import QGraphicsSimpleTextItem
+
+    for sp in spans or []:
+        text = (sp.get("text") or "").strip()
+        if not text:
+            continue
+        origin = sp.get("origin")
+        if not origin or len(origin) < 2:
+            continue
+        try:
+            x0, y0 = float(origin[0]), float(origin[1])
+            x1, y1 = transform_xy(x0, y0)
+        except Exception:
+            continue
+        item = QGraphicsSimpleTextItem(text)
+        item.setBrush(QBrush(QColor("#1a1a1a")))
+        font = item.font()
+        font.setBold(False)
+        # scene units ≈ PDF units; clamp so zoom still readable
+        try:
+            pt = float(sp.get("size") or 10.0)
+        except Exception:
+            pt = 10.0
+        font.setPointSizeF(max(6.0, min(pt, 28.0)))
+        item.setFont(font)
+        item.setZValue(z)
+        item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        # Rotate with text direction if present (PDF y-down → Qt y-down similar)
+        d = sp.get("dir") or [1.0, 0.0]
+        try:
+            dx, dy = float(d[0]), float(d[1])
+            # Allow caller to pass rotated dir via sp["_dir_scene"]
+            if sp.get("_dir_scene"):
+                dx, dy = float(sp["_dir_scene"][0]), float(sp["_dir_scene"][1])
+            ang = math.degrees(math.atan2(dy, dx))
+            item.setRotation(ang)
+        except Exception:
+            pass
+        br = item.boundingRect()
+        item.setPos(x1 - br.width() / 2.0, y1 - br.height() / 2.0)
+        scene.addItem(item)
+
+def review_piece_orientations(selected, text_spans=None, name_hints=None):
     """
     Directional fabrics: show cut outlines with UP arrow (arrowhead = up).
-    Each piece is rotated for display so up is screen-up. Click to flip 180°.
+    Overlay assigned lines-layer text on each piece. Click to rotate 90°.
     Returns False if cancelled.
     """
     import sys
@@ -5080,10 +5216,12 @@ def review_piece_orientations(selected):
             super().mouseReleaseEvent(e)
 
     class OrientDialog(QDialog):
-        def __init__(self, fab, pieces):
+        def __init__(self, fab, pieces, span_pools, name_hints=None):
             super().__init__()
             self._fab = fab
             self._pieces = pieces
+            self._span_pools = span_pools
+            self._name_hints = name_hints or []
             self.setWindowTitle(f"Orientation – {fab.get('name', 'fabric')} (directional)")
             self.resize(1100, 750)
 
@@ -5186,6 +5324,54 @@ def review_piece_orientations(selected):
                 self._scene.addItem(PiecePoly(p, poly_pts, self._rebuild_scene))
                 add_up_arrow(self._scene, cx, cy, 0.28 * diag)
 
+                # Lines-layer text: same rotate-about-centroid + translate as the piece
+                try:
+                    pi = self._pieces.index(p)
+                    raw_spans = self._span_pools[pi] if pi < len(self._span_pools) else []
+                except Exception:
+                    raw_spans = []
+                raw_spans = identity_spans_for_overlay(
+                    raw_spans, name_hints=self._name_hints
+                )
+                try:
+                    pts0 = p.get("points") or []
+                    poly0 = Polygon([(float(x), float(y)) for x, y in pts0])
+                    if not poly0.is_valid:
+                        poly0 = poly0.buffer(0)
+                    ox = float(poly0.centroid.x)
+                    oy = float(poly0.centroid.y)
+                except Exception:
+                    ox = oy = 0.0
+                rot = -90.0 - float(ang)
+                rad = math.radians(rot)
+                cos_r, sin_r = math.cos(rad), math.sin(rad)
+                # shapely rotate is CCW around centroid; then translate by (cursor_x - minx, row_y - miny)
+                # minx/miny are bounds *after* rotate — already computed above as minx, miny
+                tx = cursor_x - minx
+                ty = row_y - miny
+
+                def transform_xy(x, y, _ox=ox, _oy=oy, _c=cos_r, _s=sin_r, _tx=tx, _ty=ty):
+                    # CCW around original centroid, then shift into layout cell
+                    dx, dy = float(x) - _ox, float(y) - _oy
+                    xr = _ox + _c * dx - _s * dy
+                    yr = _oy + _s * dx + _c * dy
+                    return xr + _tx, yr + _ty
+
+                scene_spans = []
+                for sp in raw_spans:
+                    sp2 = dict(sp)
+                    d = sp.get("dir") or [1.0, 0.0]
+                    try:
+                        dx, dy = float(d[0]), float(d[1])
+                        # rotate direction by same rot
+                        rdx = cos_r * dx - sin_r * dy
+                        rdy = sin_r * dx + cos_r * dy
+                        sp2["_dir_scene"] = [rdx, rdy]
+                    except Exception:
+                        pass
+                    scene_spans.append(sp2)
+                add_span_text_items(self._scene, scene_spans, transform_xy, z=8)
+
                 cursor_x += w + gap
                 row_h = max(row_h, h)
 
@@ -5213,7 +5399,8 @@ def review_piece_orientations(selected):
     app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
     for fab, pieces in jobs:
-        dlg = OrientDialog(fab, pieces)
+        pools = assign_spans_to_pieces(pieces, text_spans or [])
+        dlg = OrientDialog(fab, pieces, pools, name_hints=name_hints)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return False
     return True
@@ -5833,7 +6020,9 @@ def main():
         attach_text_orientation(selected, orient_spans, name_hints=name_hints)
 
         print("\n=== Orientation review (directional) ===", flush=True)
-        if not review_piece_orientations(selected):
+        if not review_piece_orientations(
+            selected, text_spans=orient_spans, name_hints=name_hints
+        ):
             print("Orientation review cancelled – nothing written.")
             pattern_doc.close()
             instr_doc.close()
