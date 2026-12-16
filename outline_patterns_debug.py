@@ -2786,7 +2786,8 @@ class FaceSelector:
         return result
 
 
-def select_faces_pyside6(faces_per_piece, lines=None, assembled=None):
+def select_faces_pyside6(faces_per_piece, lines=None, assembled=None,
+                         text_spans=None, name_hints=None):
     """
     Desktop picker. Hover highlights a whole piece. First click selects it.
     Later clicks toggle inner faces. Alt-click drops the piece.
@@ -2808,7 +2809,39 @@ def select_faces_pyside6(faces_per_piece, lines=None, assembled=None):
     from shapely.geometry import Polygon
 
     lines = lines or []
+    text_spans = text_spans or []
+    name_hints = name_hints or []    
     pieces = {pi: fl for pi, fl in faces_per_piece}
+
+    # One polygon per source piece (union of faces) for text assignment
+    _assign_pieces = []
+    _assign_pis = []
+    for pi, fl in faces_per_piece:
+        try:
+            polys = []
+            for face in fl:
+                pts = face.get("points") or []
+                if len(pts) < 3:
+                    continue
+                poly = Polygon([(float(x), float(y)) for x, y in pts])
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+                if not poly.is_empty:
+                    polys.append(poly)
+            if not polys:
+                continue
+            u = unary_union(polys)
+            if u.geom_type == "MultiPolygon":
+                u = max(u.geoms, key=lambda g: g.area)
+            if u.geom_type != "Polygon":
+                continue
+            coords = list(u.exterior.coords)
+            _assign_pieces.append({"points": coords[:-1], "source_piece": pi})
+            _assign_pis.append(pi)
+        except Exception:
+            continue
+    _span_pools = assign_spans_to_pieces(_assign_pieces, text_spans)
+    _pool_by_pi = {pi: pool for pi, pool in zip(_assign_pis, _span_pools)}
 
     if assembled is not None:
         r = assembled["global_rect"]
@@ -2933,6 +2966,21 @@ def select_faces_pyside6(faces_per_piece, lines=None, assembled=None):
                     ln.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
                     ln.setZValue(8)
                     self.scene.addItem(ln)
+
+            self._pool_by_pi = _pool_by_pi
+            self._name_hints = name_hints
+            # Identity labels on every piece (help choose what to select)
+            self._label_items = []
+            for pi, pool in _pool_by_pi.items():
+                id_spans = identity_spans_for_overlay(
+                    pool, name_hints=name_hints
+                )
+                add_span_text_items(
+                    self.scene,
+                    id_spans,
+                    lambda x, y: (float(x), float(y)),
+                    z=9,
+                )            
 
             hint = QLabel(
                 (subtitle + "\n\n" if subtitle else "")
@@ -5993,10 +6041,20 @@ def main():
         print("Click again toggles an inner face. Alt-click drops the piece.")
         print("Drag empty background to pan. Wheel to zoom.")
 
+        orient_spans = list(getattr(page, "text_spans", None) or [])
+        orient_spans += list(getattr(page_lines, "text_spans", None) or [])
+        stem_hint = _normalize_name_hint(args.pdf.stem)
+        name_hints = []
+        if stem_hint:
+            name_hints.append(stem_hint)
+            name_hints.extend(t for t in stem_hint.split() if len(t) >= 4)
+
         selected = select_faces_pyside6(
             faces_per_piece,
             lines,
             assembled=assembled_pat,
+            text_spans=orient_spans,
+            name_hints=name_hints,
         )
 
         fabrics = selected.get("fabrics", [])
