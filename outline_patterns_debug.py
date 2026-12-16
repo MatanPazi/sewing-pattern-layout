@@ -5405,7 +5405,7 @@ def review_piece_orientations(selected, text_spans=None, name_hints=None):
             return False
     return True
 
-def preview_final_pieces(selected):
+def preview_final_pieces(selected, text_spans=None, name_hints=None):
     """
     Show final cut outlines (after folds), one fabric at a time.
 
@@ -5485,9 +5485,13 @@ def preview_final_pieces(selected):
             super().mouseReleaseEvent(event)
 
     class PreviewDialog(QDialog):
-        def __init__(self, fab, fi, n_fabrics):
+        def __init__(self, fab, fi, n_fabrics, text_spans=None, name_hints=None):
             super().__init__()
             name = fab.get("name") or f"fabric_{fi}"
+            text_spans = text_spans or []
+            name_hints = name_hints or []
+            pieces_list = [p for p in (fab.get("pieces") or []) if len(p.get("points") or []) >= 3]
+            span_pools = assign_spans_to_pieces(pieces_list, text_spans)
             self.setWindowTitle(
                 f"Final cut outlines – {name}  ({fi + 1}/{n_fabrics})"
             )
@@ -5545,6 +5549,20 @@ def preview_final_pieces(selected):
                         ])
 
                 placed.append((moved, label, cx, cy, axes))
+
+                # Identity text from lines layer (pre-fold assignment)
+                try:
+                    pool_i = pieces_list.index(p)
+                    raw = span_pools[pool_i] if pool_i < len(span_pools) else []
+                except Exception:
+                    raw = []
+                id_spans = identity_spans_for_overlay(raw, name_hints=name_hints)
+
+                def transform_xy(x, y, _dx=dx, _dy=dy):
+                    return float(x) + _dx, float(y) + _dy
+
+                add_span_text_items(self.scene, id_spans, transform_xy, z=9)
+
                 cursor_x += w + gap
                 row_h = max(row_h, h)
                 max_row_w = max(max_row_w, cursor_x)
@@ -5649,7 +5667,10 @@ def preview_final_pieces(selected):
     fi = 0
     while fi < n:
         print(f"  preview: build dialog fabric {fi + 1}/{n}…", flush=True)
-        dlg = PreviewDialog(fabrics[fi], fi, n)
+        dlg = PreviewDialog(
+            fabrics[fi], fi, n,
+            text_spans=text_spans, name_hints=name_hints,
+        )
 
         # fit_dialog_on_screen has native-crashed on Windows; skip for stability
         print("  preview: skip fit_dialog_on_screen", flush=True)
@@ -6029,7 +6050,9 @@ def main():
             return
 
         print("\n=== Final cut outlines (after folds) ===")
-        preview_result = preview_final_pieces(selected)
+        preview_result = preview_final_pieces(
+            selected, text_spans=orient_spans, name_hints=name_hints,
+        )
         if preview_result is True:
             break
         if preview_result == "back":
