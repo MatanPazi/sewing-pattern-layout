@@ -1956,6 +1956,7 @@ def step_write_selected(selected, out_dir: Path, stem: str):
                 "up_confidence": p.get("up_confidence", 0.0),
                 "up_flipped": bool(p.get("up_flipped", False)),
                 "detected_text": p.get("detected_text") or [],
+                "identity_labels": p.get("identity_labels") or [],
             })
         payload.append({
             "name": fab["name"],
@@ -6126,6 +6127,19 @@ def main():
         pattern_doc.close()
         instr_doc.close()
         return
+
+    # Identity labels for placement PNG (name + number, pre-fold assignment)
+    for fab in selected.get("fabrics") or []:
+        pieces = fab.get("pieces") or []
+        pools = assign_spans_to_pieces(pieces, orient_spans)
+        for p, pool in zip(pieces, pools):
+            id_spans = identity_spans_for_overlay(pool, name_hints=name_hints)
+            labels = []
+            for sp in id_spans:
+                t = (sp.get("text") or "").strip()
+                if t and t not in labels:
+                    labels.append(t)
+            p["identity_labels"] = labels
 
     step_write_selected(selected, out_dir, stem)
 
