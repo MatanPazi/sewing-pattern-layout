@@ -238,6 +238,7 @@ def build_instances(fabric: dict, units_per_cm: float) -> list[dict]:
                 "grain_angle_deg": g_angle,
                 "folded": bool(piece.get("folded")),
                 "base_fold_axes": base_axes,
+                "identity_labels": list(piece.get("identity_labels") or []),
             })
     return instances
 
@@ -423,6 +424,7 @@ def place_fabric(
             "fold_axes_cm": fold_axes_cm,
             "bbox_cm": [float(v) for v in trial_poly.bounds],
             "points_cm": [[float(x), float(y)] for x, y in coords[:-1]],
+            "identity_labels": list(inst.get("identity_labels") or []),            
         })
 
     print(flush=True)  # newline after \r progress
@@ -464,13 +466,16 @@ def draw_layout(fabric_name: str, width_cm: float, length_cm: float,
             pts, closed=True, facecolor=fill, edgecolor="black",
             alpha=0.55, linewidth=0.8,
         ))
-        poly = Polygon(pts)
-        cx, cy = label_point_inside(poly, tolerance=0.5)
-        ax.text(
-            cx, cy,
-            f"{p['piece_index'] + 1}:{p['copy_index'] + 1}",
-            ha="center", va="center", fontsize=7, color="black",
-        )
+        labels = [str(t).strip() for t in (p.get("identity_labels") or []) if str(t).strip()]
+        if labels:
+            poly = Polygon(pts)
+            cx, cy = label_point_inside(poly, tolerance=0.5)
+            ax.text(
+                cx, cy,
+                "\n".join(labels),
+                ha="center", va="center", fontsize=7, color="black",
+                linespacing=1.2,
+            )
     ax.set_xlabel("width (cm) — cut edge")
     ax.set_ylabel("length (cm) — selvage direction")
     ax.set_title(
