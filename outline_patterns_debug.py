@@ -3373,7 +3373,6 @@ def select_faces_pyside6(faces_per_piece, lines=None, assembled=None,
                 self.resize(1100, 800)
                 self.went_back = False
                 self.spins = []
-                self.badges = []
                 self.anchors = []
                 self.polys = []
 
@@ -3406,21 +3405,29 @@ def select_faces_pyside6(faces_per_piece, lines=None, assembled=None,
 
                     poly = Polygon([(float(x), float(y)) for x, y in pts])
                     cx, cy = label_point_inside(poly, tolerance=5.0)  # PDF units
-                    badge = QLabel(str(i + 1), self.view.viewport())
-                    badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                    badge.setFixedSize(28, 28)
-                    badge.setStyleSheet(
-                        "background:#1f6feb; color:white; border-radius:14px; "
-                        "font-weight:700; font-size:13px;"
-                    )
                     spin = QSpinBox(self.view.viewport())
                     spin.setRange(1, 99)
                     spin.setFixedWidth(72)
                     spin.setValue(int(previous.get(p.get("source_piece"), 1)))
-                    self.badges.append(badge)
                     self.spins.append(spin)
-                    self.anchors.append((cx, cy, badge, spin))
+                    self.anchors.append((cx, cy, spin))
 
+                # Identity labels (name + number) on each outline
+                try:
+                    pools = assign_spans_to_pieces(pieces, text_spans)
+                    for p, pool in zip(pieces, pools):
+                        id_spans = identity_spans_for_overlay(
+                            pool, name_hints=name_hints
+                        )
+                        add_span_text_items(
+                            self.scene,
+                            id_spans,
+                            lambda x, y: (float(x), float(y)),
+                            z=9,
+                        )
+                except Exception as e:
+                    print(f"  copies UI text overlay: {e}", flush=True)
+                    
                 back = QPushButton("Back")
                 cont = QPushButton("Continue")
                 cont.setObjectName("approve")
@@ -3433,8 +3440,8 @@ def select_faces_pyside6(faces_per_piece, lines=None, assembled=None,
 
                 lay = QVBoxLayout(self)
                 lay.addWidget(QLabel(
-                    f"{spec['name']}: set how many copies to cut. "
-                    "The number sits on the piece. Drag to pan, wheel to zoom."
+                    f"{spec['name']}: set how many copies to cut for each piece. "
+                    "Drag to pan, wheel to zoom."
                 ))
                 if not pieces:
                     lay.addWidget(QLabel("Nothing selected. Go back, or continue to skip this fabric."))
@@ -3448,17 +3455,14 @@ def select_faces_pyside6(faces_per_piece, lines=None, assembled=None,
 
             def place_editors(self):
                 vp = self.view.viewport().rect()
-                for cx, cy, badge, spin in self.anchors:
+                for cx, cy, spin in self.anchors:
                     pt = self.view.mapFromScene(QPointF(cx, cy))
                     x, y = int(pt.x()), int(pt.y())
                     visible = vp.contains(x, y)
-                    badge.setVisible(visible)
                     spin.setVisible(visible)
                     if not visible:
                         continue
-                    badge.move(x - badge.width() // 2, y - badge.height() // 2)
-                    spin.move(x + badge.width() // 2 + 6, y - spin.height() // 2)
-                    badge.raise_()
+                    spin.move(x - spin.width() // 2, y - spin.height() // 2)
                     spin.raise_()
 
             def go_back(self):
@@ -5157,15 +5161,17 @@ def add_span_text_items(scene, spans, transform_xy, z=8):
         d = sp.get("dir") or [1.0, 0.0]
         try:
             dx, dy = float(d[0]), float(d[1])
-            # Allow caller to pass rotated dir via sp["_dir_scene"]
             if sp.get("_dir_scene"):
                 dx, dy = float(sp["_dir_scene"][0]), float(sp["_dir_scene"][1])
             ang = math.degrees(math.atan2(dy, dx))
-            item.setRotation(ang)
         except Exception:
-            pass
+            ang = 0.0
+
         br = item.boundingRect()
+        # Rotate about glyph center so angled/upside-down text stays on origin
+        item.setTransformOriginPoint(br.center())
         item.setPos(x1 - br.width() / 2.0, y1 - br.height() / 2.0)
+        item.setRotation(ang)
         scene.addItem(item)
 
 def review_piece_orientations(selected, text_spans=None, name_hints=None):
