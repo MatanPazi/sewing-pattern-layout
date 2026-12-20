@@ -6137,8 +6137,20 @@ def main():
             labels = []
             for sp in id_spans:
                 t = (sp.get("text") or "").strip()
-                if t and t not in labels:
-                    labels.append(t)
+                if not t:
+                    continue
+                origin = sp.get("origin") or [0.0, 0.0]
+                d = sp.get("dir") or [1.0, 0.0]
+                try:
+                    size = float(sp.get("size") or 10.0)
+                except Exception:
+                    size = 10.0
+                labels.append({
+                    "text": t,
+                    "origin": [float(origin[0]), float(origin[1])],
+                    "size": size,
+                    "dir": [float(d[0]), float(d[1])],
+                })
             p["identity_labels"] = labels
 
     step_write_selected(selected, out_dir, stem)
