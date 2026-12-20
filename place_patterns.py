@@ -37,6 +37,25 @@ from shapely.geometry import Polygon, LineString
 # General helpers
 # ------------------------------------------------------------------
 
+def _fontsize_for_height_cm(ax, height_cm: float) -> float:
+    """Map a height in data-cm to a matplotlib fontsize in points."""
+    fig = ax.figure
+    # Axis bbox in inches (after draw); fall back if not drawn yet
+    try:
+        fig.canvas.draw()
+        bbox = ax.get_window_extent().transformed(fig.dpi_scale_trans.inverted())
+        ax_h_in = max(bbox.height, 1e-6)
+    except Exception:
+        ax_h_in = max(fig.get_size_inches()[1] * 0.8, 1e-6)
+    y0, y1 = ax.get_ylim()
+    data_h = abs(y1 - y0)
+    if data_h < 1e-9:
+        return 7.0
+    # points = inches * 72
+    fs = float(height_cm) * (ax_h_in / data_h) * 72.0
+    
+    return max(3.0, min(fs, 24.0))
+
 def label_point_inside(poly, tolerance=0.5):
     """
     Point suitable for a label: inside the polygon, near the visual center.
@@ -184,6 +203,86 @@ def apply_pose(poly: Polygon, rotation_deg: float, mirrored: bool) -> Polygon:
         out = rotate(out, rotation_deg, origin="centroid", use_radians=False)
     return out
 
+def _rot_vec(dx: float, dy: float, angle_deg: float) -> tuple[float, float]:
+    rad = math.radians(angle_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return c * dx - s * dy, s * dx + c * dy
+
+
+def _rot_pt(x: float, y: float, ox: float, oy: float, angle_deg: float) -> tuple[float, float]:
+    rdx, rdy = _rot_vec(x - ox, y - oy, angle_deg)
+    return ox + rdx, oy + rdy
+
+
+def labels_to_base_cm(
+    labels: list,
+    poly_cm: Polygon,
+    g_angle: float | None,
+    directional: bool,
+    up_angle: float | None,
+    units_per_cm: float,
+) -> list[dict]:
+    """
+    PDF identity_labels → centimetre space, same grain/up as base_poly.
+    Each item: text, origin_cm (x,y), size_cm, dir (ux,uy).
+    """
+    out = []
+    cx, cy = float(poly_cm.centroid.x), float(poly_cm.centroid.y)
+
+    for lab in labels or []:
+        if isinstance(lab, str):
+            t = lab.strip()
+            if t:
+                out.append({
+                    "text": t,
+                    "origin_cm": None,
+                    "size_cm": None,
+                    "dir": [1.0, 0.0],
+                })
+            continue
+
+        t = str(lab.get("text") or "").strip()
+        if not t:
+            continue
+        origin = lab.get("origin") or [0.0, 0.0]
+        d = lab.get("dir") or [1.0, 0.0]
+        try:
+            x = float(origin[0]) / units_per_cm
+            y = float(origin[1]) / units_per_cm
+            dx, dy = float(d[0]), float(d[1])
+            size_cm = float(lab.get("size") or 10.0) / units_per_cm
+        except Exception:
+            continue
+        dl = math.hypot(dx, dy) or 1.0
+        dx, dy = dx / dl, dy / dl
+
+        # Grain → +Y (same as orient_grain_to_length)
+        if g_angle is not None:
+            delta = 90.0 - float(g_angle)
+            x, y = _rot_pt(x, y, cx, cy, delta)
+            dx, dy = _rot_vec(dx, dy, delta)
+
+        # Directional up (same rules as orient_up_to_length)
+        if directional and up_angle is not None:
+            if g_angle is None:
+                delta = 90.0 - float(up_angle)
+                x, y = _rot_pt(x, y, cx, cy, delta)
+                dx, dy = _rot_vec(dx, dy, delta)
+            else:
+                grain_delta = 90.0 - float(g_angle)
+                aligned = float(up_angle) + grain_delta
+                error = (aligned - 90.0 + 180.0) % 360.0 - 180.0
+                if abs(abs(error) - 180.0) <= 25.0:
+                    x, y = _rot_pt(x, y, cx, cy, 180.0)
+                    dx, dy = _rot_vec(dx, dy, 180.0)
+
+        out.append({
+            "text": t,
+            "origin_cm": [x, y],
+            "size_cm": size_cm,
+            "dir": [dx, dy],
+        })
+    return out
 
 # ------------------------------------------------------------------
 # Instance expansion
@@ -209,6 +308,15 @@ def build_instances(fabric: dict, units_per_cm: float) -> list[dict]:
             up_angle = piece.get("up_angle_deg")
             if up_angle is not None:
                 base = orient_up_to_length(base, float(up_angle), g_angle)
+        up_angle = piece.get("up_angle_deg") if directional else None
+        base_labels = labels_to_base_cm(
+            piece.get("identity_labels") or [],
+            poly_cm,
+            g_angle,
+            directional,
+            float(up_angle) if up_angle is not None else None,
+            units_per_cm,
+        )        
         base_axes = []
         for ax in (piece.get("fold_axes") or []):
             if len(ax) < 4:
@@ -238,7 +346,7 @@ def build_instances(fabric: dict, units_per_cm: float) -> list[dict]:
                 "grain_angle_deg": g_angle,
                 "folded": bool(piece.get("folded")),
                 "base_fold_axes": base_axes,
-                "identity_labels": list(piece.get("identity_labels") or []),
+                "base_labels": base_labels,
             })
     return instances
 
@@ -412,6 +520,44 @@ def place_fabric(
             c = list(line.coords)
             fold_axes_cm.append([c[0][0], c[0][1], c[1][0], c[1][1]])
 
+        labels_cm = []
+        pre = inst["base_poly"]
+        if inst["mirrored"]:
+            pre = mirror_across_y(pre)
+        bcx = float(inst["base_poly"].centroid.x)
+        for lab in inst.get("base_labels") or []:
+            text = (lab.get("text") or "").strip()
+            if not text:
+                continue
+            origin = lab.get("origin_cm")
+            size_cm = lab.get("size_cm")
+            dvec = lab.get("dir") or [1.0, 0.0]
+            if origin is None:
+                labels_cm.append({
+                    "text": text,
+                    "origin_cm": None,
+                    "size_cm": size_cm,
+                    "dir": dvec,
+                })
+                continue
+            x, y = float(origin[0]), float(origin[1])
+            vx, vy = float(dvec[0]), float(dvec[1])
+            if inst["mirrored"]:
+                x = 2.0 * bcx - x
+                vx = -vx
+            if abs(rot) > 1e-9:
+                ocx, ocy = float(pre.centroid.x), float(pre.centroid.y)
+                x, y = _rot_pt(x, y, ocx, ocy, rot)
+                vx, vy = _rot_vec(vx, vy, rot)
+            x += dx
+            y += dy
+            labels_cm.append({
+                "text": text,
+                "origin_cm": [x, y],
+                "size_cm": size_cm,
+                "dir": [vx, vy],
+            })
+
         placements.append({
             "piece_index": inst["piece_index"],
             "copy_index": inst["copy_index"],
@@ -424,7 +570,7 @@ def place_fabric(
             "fold_axes_cm": fold_axes_cm,
             "bbox_cm": [float(v) for v in trial_poly.bounds],
             "points_cm": [[float(x), float(y)] for x, y in coords[:-1]],
-            "identity_labels": list(inst.get("identity_labels") or []),            
+            "identity_labels": labels_cm,
         })
 
     print(flush=True)  # newline after \r progress
@@ -466,15 +612,39 @@ def draw_layout(fabric_name: str, width_cm: float, length_cm: float,
             pts, closed=True, facecolor=fill, edgecolor="black",
             alpha=0.55, linewidth=0.8,
         ))
-        labels = [str(t).strip() for t in (p.get("identity_labels") or []) if str(t).strip()]
-        if labels:
-            poly = Polygon(pts)
-            cx, cy = label_point_inside(poly, tolerance=0.5)
+        poly = Polygon(pts)
+        for lab in p.get("identity_labels") or []:
+            if isinstance(lab, str):
+                text = lab.strip()
+                if not text:
+                    continue
+                cx, cy = label_point_inside(poly, tolerance=0.5)
+                ax.text(cx, cy, text, ha="center", va="center", fontsize=7, color="black")
+                continue
+            text = str(lab.get("text") or "").strip()
+            if not text:
+                continue
+            origin = lab.get("origin_cm")
+            if not origin:
+                cx, cy = label_point_inside(poly, tolerance=0.5)
+                ax.text(cx, cy, text, ha="center", va="center", fontsize=7, color="black")
+                continue
+            x, y = float(origin[0]), float(origin[1])
+            dvec = lab.get("dir") or [1.0, 0.0]
+            ang = math.degrees(math.atan2(float(dvec[1]), float(dvec[0])))
+            size_cm = lab.get("size_cm")
+            if size_cm is not None and size_cm > 0:
+                # PDF "size" was scaled to cm; use ~0.8 of that as text height
+                fs = _fontsize_for_height_cm(ax, float(size_cm) * 0.55)
+            else:
+                fs = _fontsize_for_height_cm(ax, 0.25)
             ax.text(
-                cx, cy,
-                "\n".join(labels),
-                ha="center", va="center", fontsize=7, color="black",
-                linespacing=1.2,
+                x, y, text,
+                ha="center", va="center",
+                fontsize=fs, color="black",
+                rotation=ang, rotation_mode="anchor",
+                zorder=6,
+                clip_on=True,  # don't draw outside axes; optional
             )
     ax.set_xlabel("width (cm) — cut edge")
     ax.set_ylabel("length (cm) — selvage direction")
@@ -484,7 +654,7 @@ def draw_layout(fabric_name: str, width_cm: float, length_cm: float,
     )
     ax.grid(True, alpha=0.25)
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    fig.savefig(out_path, dpi=400, bbox_inches="tight")
     plt.close(fig)
     print(f"Layout PNG → {out_path}")
     open_file(out_path)
